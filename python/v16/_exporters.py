@@ -158,7 +158,7 @@ def export_pprof_from_records(
         raise ValueError("untimed CPU samples require disjoint code ranges")
     strings = {"": 0}
     functions: dict[tuple[str, str], int] = {}
-    locations: dict[int, int] = {}
+    locations: dict[tuple[int, bool], int] = {}
 
     def string(text: str) -> int:
         return strings.setdefault(text, len(strings))
@@ -184,16 +184,18 @@ def export_pprof_from_records(
         mapping += _integer(10, int(granularity == "prim" and bool(rec.prim_op_names)))
         profile.extend(_bytes(3, mapping))
 
-    def location(pc: int) -> int:
-        if pc in locations:
-            return locations[pc]
-        loc_id = locations[pc] = len(locations) + 1
+    def location(pc: int, is_leaf: bool) -> int:
+        key = (pc, is_leaf)
+        if key in locations:
+            return locations[key]
+        loc_id = locations[key] = len(locations) + 1
         loc = _integer(1, loc_id) + _integer(3, pc)
-        i = bisect_right(records, pc, key=lambda r: r.start_pc)
-        if i and pc < records[i - 1].end_pc:
+        lookup_pc = pc if is_leaf or pc == 0 else pc - 1
+        i = bisect_right(records, lookup_pc, key=lambda r: r.start_pc)
+        if i and lookup_pc < records[i - 1].end_pc:
             rec = records[i - 1]
             loc += _integer(2, i)
-            idx = rec.prim_at(pc)
+            idx = rec.prim_at(lookup_pc)
             lineno = V16_NO_LINE if idx is None else rec.prim_locs[idx].py_lineno
             if granularity == "prim" and idx is not None and rec.prim_op_names:
                 loc += line(f"v16::prim::{rec.prim_op_names[idx]}", rec.filename, lineno)
@@ -202,7 +204,8 @@ def export_pprof_from_records(
         return loc_id
 
     for count, pcs in parse_gperftools_cpu_profile(Path(raw_prof_path).read_bytes()):
-        sample = _packed(1, map(location, pcs)) + _packed(2, [count])
+        loc_ids = (location(pc, idx == 0) for idx, pc in enumerate(pcs))
+        sample = _packed(1, loc_ids) + _packed(2, [count])
         profile.extend(_bytes(2, sample))
     for text in strings:
         profile.extend(_bytes(6, text.encode()))
@@ -262,8 +265,9 @@ def export_jitdump_from_records(
         elf_machine = {"x86_64": 62, "aarch64": 183, "arm64": 183}[os.uname().machine]
 
     def read_live(address: int, size: int) -> bytes:
-        with open("/proc/self/mem", "rb", buffering=0) as mem:
-            return os.pread(mem.fileno(), size, address)
+        import ctypes
+
+        return ctypes.string_at(address, size)
 
     events: list[tuple[int, bytes]] = []
     for index, rec in enumerate(sym_records, 1):
