@@ -231,6 +231,11 @@ foreach(_v16_sub_opt
     cpp/src/substrate/executable_pool.cpp
     cpp/src/substrate/runtime/code_pool.cpp
     cpp/src/substrate/runtime/sym_table.cpp
+    cpp/src/substrate/prim/ssa_builder.cpp
+    cpp/src/substrate/prim/simplify.cpp
+    cpp/src/substrate/prim/container.cpp
+    cpp/src/substrate/prim/ownership.cpp
+    cpp/src/substrate/prim/resume_boxed.cpp
 )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_v16_sub_opt}")
         list(APPEND V16_SUBSTRATE_SOURCES "${_v16_sub_opt}")
@@ -280,6 +285,14 @@ target_link_libraries(test_substrate PRIVATE v16_substrate)
 v16_apply_warnings(test_substrate)
 target_compile_options(test_substrate PRIVATE -UNDEBUG)
 add_test(NAME substrate_unit_tests COMMAND test_substrate)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_prim.cpp")
+    add_executable(test_prim cpp/tests/test_prim.cpp)
+    target_link_libraries(test_prim PRIVATE v16_substrate)
+    v16_apply_warnings(test_prim)
+    target_compile_options(test_prim PRIVATE -UNDEBUG)
+    add_test(NAME prim_ir_unit_tests COMMAND test_prim)
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_abi_c11.c")
     add_executable(test_abi_c11 cpp/tests/test_abi_c11.c)

@@ -6,5 +6,7 @@
 
 #include "substrate/abi.hpp"
 #include "substrate/debug.hpp"
+#include "substrate/prim/ir.hpp"
+#include "substrate/prim/ssa_builder.hpp"
 #include "substrate/runtime/arena.hpp"
 #include "substrate/runtime/code_pool.hpp"
