@@ -8,10 +8,13 @@ else:
     from _exporters import SYM_LAYOUT, SymRecord, live_symbols
 
 
-def format_v16_frame(pc: int, sym_records: Sequence[SymRecord]) -> str | None:
+def format_v16_frame(
+    pc: int, sym_records: Sequence[SymRecord], *, is_leaf: bool = True
+) -> str | None:
+    lookup_pc = pc if is_leaf or pc == 0 else pc - 1
     for rec in sym_records:
-        if not rec.unload_mono_ns and rec.start_pc <= pc < rec.end_pc:
-            idx = rec.prim_at(pc)
+        if not rec.unload_mono_ns and rec.start_pc <= lookup_pc < rec.end_pc:
+            idx = rec.prim_at(lookup_pc)
             name = f"py::{rec.qualname} +0x{pc - rec.start_pc:x}"
             if idx is None:
                 return name
@@ -31,8 +34,8 @@ def _snapshot(process):
     options.SetTimeoutInMicroSeconds(1000000)
 
     def copy(addr, count):
-        ptr = f"(struct v16_sym_record*){addr}ULL"
-        expr = f"(unsigned long)v16_copy_sym_records({ptr}, {count}ULL)"
+        fn = "((unsigned long (*)(void*, unsigned long))v16_copy_sym_records)"
+        expr = f"{fn}((void*){addr}ULL, {count}ULL)"
         value = frame.EvaluateExpression(expr, options)
         if value.error.Fail():
             raise RuntimeError(value.error.GetCString())
@@ -63,7 +66,7 @@ def backtrace(debugger, command, result, _):
     process = debugger.GetSelectedTarget().process
     records = _snapshot(process)
     for frame in process.selected_thread:
-        label = format_v16_frame(frame.pc, records)
+        label = format_v16_frame(frame.pc, records, is_leaf=(frame.idx == 0))
         result.AppendMessage(f"#{frame.idx} {label}" if label else str(frame))
 
 

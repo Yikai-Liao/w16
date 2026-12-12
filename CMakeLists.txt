@@ -422,6 +422,12 @@ if(V16_BUILD_PYEXT)
                     "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_swar_oracle.py"
         )
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_offline_exporters.py")
+        add_test(
+            NAME offline_exporters_tests
+            COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_offline_exporters.py"
+        )
+    endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp/tests/test_py_manifest.cpp")
         Python_add_library(py_manifest_probe MODULE WITH_SOABI

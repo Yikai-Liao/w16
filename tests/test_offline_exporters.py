@@ -97,11 +97,19 @@ class OfflineTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
         self.raw = self.folder / "samples.prof"
-        words = (0, 3, 0, 10000, 0, 303, len(PCS), *PCS, 0, 1, 0)
-        self.raw.write_bytes(struct.pack(f"<{len(words)}Q", *words) + b"mapped libraries\n")
+        sample_words: list[int] = [0, 3, 0, 10000, 0]
+        for pc in PCS:
+            sample_words.extend((303, 1, pc))
+        sample_words.extend((0, 1, 0))
+        self.raw.write_bytes(
+            struct.pack(f"<{len(sample_words)}Q", *sample_words) + b"mapped libraries\n"
+        )
 
     def test_cpu_profile(self):
-        self.assertEqual(parse_gperftools_cpu_profile(self.raw.read_bytes()), [(303, PCS)])
+        self.assertEqual(
+            parse_gperftools_cpu_profile(self.raw.read_bytes()),
+            [(303, (pc,)) for pc in PCS],
+        )
         self.assertEqual(
             parse_gperftools_cpu_profile(b"# samples\n3: 0x1004 20\n1 0xFF"),
             [(3, (4100, 20)), (1, (255,))],
@@ -131,9 +139,9 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual((mapping[2][0], mapping[3][0]), (REC.start_pc, REC.end_pc))
         fns = {f[1][0]: strings[f[2][0]] for f in map(fields, profile[5])}
         locs = {loc[1][0]: loc for loc in map(fields, profile[4])}
-        sample = fields(profile[2][0])
-        self.assertEqual(packed(sample[2][0]), [303])
-        stack = [locs[i] for i in packed(sample[1][0])]
+        samples = list(map(fields, profile[2]))
+        self.assertEqual([packed(s[2][0]) for s in samples], [[303]] * len(PCS))
+        stack = [locs[packed(s[1][0])[0]] for s in samples]
         self.assertEqual(tuple(loc[3][0] for loc in stack), PCS)
         py = f"py::{REC.qualname}"
         for loc, op, lineno in zip(
@@ -198,6 +206,39 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", dest.read_bytes(), 4)[0], 1)
         self.assertEqual([k for k, _, _ in dump_events(dest.read_bytes())], [2, 0])
 
+        import ctypes
+
+        live_buf = ctypes.create_string_buffer(code, len(code))
+        live_addr = ctypes.addressof(live_buf)
+        live_rec = replace(REC, start_pc=live_addr, end_pc=live_addr + len(code), unload_mono_ns=0)
+        live_dest = self.folder / "jit-live.dump"
+        export_jitdump_from_records([live_rec], live_dest)
+        live_events = list(dump_events(live_dest.read_bytes()))
+        self.assertTrue(live_events[1][2].endswith(code))
+
+    def test_non_leaf_return_address_attribution(self):
+        # pcs[0]=0x101E as leaf is in epilogue (no line); pcs[1]=0x101E and pcs[2]=0x100A are
+        # caller return addresses and must attribute to 0x101D ('store':181) and 0x1009 ('add':180).
+        stack_raw = self.folder / "callstack.prof"
+        stack_raw.write_bytes(b"7: 0x101E 0x101E 0x100A\n")
+        out = self.folder / "callstack.pb.gz"
+        export_pprof_from_records([REC], stack_raw, out, granularity="prim")
+        profile = fields(gzip.decompress(out.read_bytes()))
+        strings = [s.decode() for s in profile[6]]
+        fns = {f[1][0]: strings[f[2][0]] for f in map(fields, profile[5])}
+        locs = {loc[1][0]: loc for loc in map(fields, profile[4])}
+        loc_ids = packed(fields(profile[2][0])[1][0])
+        self.assertEqual(len(loc_ids), 3)
+        self.assertNotEqual(loc_ids[0], loc_ids[1])
+        self.assertEqual(len(list(map(fields, locs[loc_ids[0]][4]))), 1)
+        self.assertNotIn(2, fields(locs[loc_ids[0]][4][0]))
+        caller1_lines = [fields(x) for x in locs[loc_ids[1]][4]]
+        self.assertEqual([fns[x[1][0]] for x in caller1_lines], ["v16::prim::store", "py::C.méthod"])
+        self.assertEqual(caller1_lines[0][2], [181])
+        caller2_lines = [fields(x) for x in locs[loc_ids[2]][4]]
+        self.assertEqual([fns[x[1][0]] for x in caller2_lines], ["v16::prim::add", "py::C.méthod"])
+        self.assertEqual(caller2_lines[0][2], [180])
+
     def test_invalid_code(self):
         with self.assertRaises(ValueError):
             export_jitdump_from_records([replace(REC, unload_mono_ns=130)])
@@ -231,6 +272,14 @@ class OfflineTests(unittest.TestCase):
         for pc in (0x1000, 0x1003, 0x101E, 0x101F):
             self.assertNotIn("module.py", format_v16_frame(pc, [REC]))
         self.assertNotIn("module.py:", format_v16_frame(0x100B, [REC]))
+        self.assertEqual(
+            format_v16_frame(0x101E, [REC], is_leaf=False),
+            "py::C.méthod +0x1e at module.py:181 (bc=30) v16::prim::store",
+        )
+        self.assertEqual(
+            format_v16_frame(0x100A, [REC], is_leaf=False),
+            "py::C.méthod +0xa at module.py:180 (bc=12) v16::prim::add",
+        )
 
 
 if __name__ == "__main__":

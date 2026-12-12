@@ -49,6 +49,17 @@ bool test_compat() {
     V16_CHECK(dict_get_item_ref(mp.get(), val.get(), &result) == -1);
     V16_CHECK(!result && PyErr_ExceptionMatches(PyExc_TypeError));
     PyErr_Clear();
+    V16_RACE_PAUSE(3u);
+    configure_race_pause(uint64_t{1} << 3u, 1u);
+    V16_RACE_PAUSE(3u);
+    configure_race_pause(0ULL, 0u);
+
+    mutex fork_mu;
+    fork_mu.lock();
+    V16_CHECK(fork_mu.reinit_after_fork());
+    {
+        lock_guard after_fork(fork_mu);
+    }
     return true;
 }
 
@@ -112,6 +123,15 @@ bool test_refs() {
     V16_CHECK(rc.refcnt_width == sizeof(obj->ob_refcnt));
     V16_CHECK((rc.immortal_bit_check & Py_None->ob_refcnt) != 0);
     V16_CHECK((rc.immortal_bit_check & obj->ob_refcnt) == 0);
+    // Simulate a non-canonical immortal refcount (bit 31 set, low bit perturbed from initial).
+    const auto saved_none_rc = Py_None->ob_refcnt;
+    const auto perturbed_rc = static_cast<Py_ssize_t>(static_cast<uint64_t>(saved_none_rc) ^ 1ULL);
+    Py_None->ob_refcnt = perturbed_rc;
+    const bool still_immortal = is_immortal_obj(Py_None);
+    const uint32_t dec_status = rc.decref_pmost(reinterpret_cast<uint64_t>(Py_None));
+    const bool untouched = (Py_None->ob_refcnt == perturbed_rc);
+    Py_None->ob_refcnt = saved_none_rc;
+    V16_CHECK(still_immortal && dec_status == 0u && untouched);
 #endif
     return true;
 }
