@@ -4,18 +4,9 @@ This specification owns decisions **D1** (untyped 32-primitive SSA × 16 `val_re
 
 ## 1. Value Representations, Typed Handles `prim::val<T>`, and `16 B` SSA Nodes (`cpp/include/substrate/prim/ir.hpp`)
 
-`<substrate/prim/ir.hpp>` leaks zero `<Python.h>`, `<hwy/highway.h>`, or OS headers. Operations return `result<T>` without C++ exception unwinding:
+The [C++ declarations](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ir.hpp#L21-L122) own the representation tags and typed handles. Keep the inventory below machine-readable for the [conformance audit](../../../bench/tools/audit_conformance.py). Compare every numeric value with the build. Name sets alone miss a swap. No interpreter header enters the substrate.
 
 ```cpp
-// SPDX-License-Identifier: MIT
-#pragma once
-
-#include <concepts>
-#include <cstdint>
-#include <span>
-
-namespace v16::prim {
-
 enum class val_rep : uint8_t {
     void_      = 0,
     bool_      = 1,
@@ -29,133 +20,27 @@ enum class val_rep : uint8_t {
     span_view  = 14, // Managed PEP 3118 / PEP 393 buffer stream token
     locked_tok = 15, // Free-threaded critical-section witness (0 physical registers)
 };
-
-struct any_rep {};
-struct obj_ref { uint64_t raw; };
-struct exact_acc {};
-struct span_view {};
-struct locked_tok {};
-
-template <typename T>
-concept scalar_val =
-    std::same_as<T, bool> ||
-    std::same_as<T, int8_t>  || std::same_as<T, uint8_t>  ||
-    std::same_as<T, int16_t> || std::same_as<T, uint16_t> ||
-    std::same_as<T, int32_t> || std::same_as<T, uint32_t> ||
-    std::same_as<T, int64_t> || std::same_as<T, uint64_t> ||
-    std::same_as<T, float>   || std::same_as<T, double>;
-
-template <typename T>
-concept prim_val =
-    scalar_val<T> ||
-    std::same_as<T, obj_ref>    ||
-    std::same_as<T, exact_acc>  ||
-    std::same_as<T, span_view>  ||
-    std::same_as<T, locked_tok>;
-
-template <typename T = any_rep>
-struct val {
-    uint32_t id = UINT32_MAX;
-    [[nodiscard]] constexpr bool valid() const noexcept { return id != UINT32_MAX; }
-    [[nodiscard]] constexpr operator val<any_rep>() const noexcept { return {id}; }
-};
-
-enum class ovf_policy : uint8_t {
-    wrap                 = 0, // Two's-complement wrap or range-proven non-overflowing
-    deopt_on_ovf         = 1, // Branch to cutpoint_id on signed overflow or sign-bit loss
-    deopt_on_zero_or_neg = 2, // Branch to cutpoint_id on zero divisor or negative shift count
-};
-
-enum class borrow_kind : uint8_t {
-    none         = 0, // Must hold an explicit owned reference
-    call_arg     = 1, // Anchored on caller vectorcall stack args[0..nargs)
-    pinned_const = 2, // Proven immortal for the entire unit lifetime (D3)
-    locked_scope = 3, // Uninterrupted val<locked_tok> critical section or thread-exclusive domain
-};
-
-// Fixed 16-byte SSA node: 4 nodes pack into one 64-byte cache line
-struct alignas(16) prim_node {
-    uint8_t  op;        // prim_op (0..31)
-    val_rep  rep;       // Output value representation
-    uint8_t  subop;     // Arithmetic subop / comparison predicate / cast kind
-    uint8_t  policy;    // ovf_policy or memory-order modifier
-    uint16_t aux_id;    // cutpoint_id / field_desc_id / target_bb_id
-    uint16_t extra_u16; // Extended slot idx or block-edge arg count
-    uint32_t lhs;       // Operand 0 or const-pool / edge-arg start offset
-    uint32_t rhs;       // Operand 1 or val<locked_tok> witness ID
-};
-static_assert(sizeof(prim_node) == 16, "prim_node must remain 16 bytes");
-
-template <typename Fn>
-decltype(auto) visit_scalar_rep(val_rep rep, Fn&& fn);
-
-} // namespace v16::prim
 ```
-
 
 ### 1.1 Single-Pass On-the-Fly SSA Builder and Duality Side Table (`cpp/include/substrate/prim/ssa_builder.hpp`)
 
-```cpp
-// SPDX-License-Identifier: MIT
-#pragma once
+Use the [typed builder](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ssa_builder.hpp#L457-L505) and [graph records](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ir.hpp#L240-L296). Keep the 16-byte node, 8-byte boxed/unboxed pair and 20-byte event. Store a local event's source position and execute it before its anchor in block order. A late insertion can give an earlier instruction a larger ID. Never sort the program by node ID.
 
-#include <cstdint>
-#include "substrate/prim/ir.hpp"
+**Describe operands once.** Extend [`ops.def`](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ops.def#L9-L51) with the operand layout for each legal form. The table in section 3 numbers rows from one. The encoded operation starts at zero (`#26 call_direct` is code 25). Distinguish SSA uses including packed, optional and pooled ones from block, descriptor, constant and exit indices. Check bounds, arity and representation before narrowing or dispatch. Reject a non-scalar at scalar dispatch, even where an unchecked [default](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ir.hpp#L106-L122) would select `i64`. An effect flag alone cannot authorize deleting a guard, a poll or a fallible box.
 
-namespace v16::prim {
+Use that layout for the builder, [alias fixup](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/src/substrate/prim/ssa_builder.cpp#L668-L759), liveness and [D20's proof vocabulary](semantic-verification.md#from-a-rule-to-a-particular-compilation). For example, [`select`](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ssa_builder.hpp#L135-L144) packs a condition across two fields. [`guard_epoch`](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ssa_builder.hpp#L200-L212) accepts an untagged `exp_val_or_const` while fixup rewrites only its base. Specify a constant index here. If a runtime expectation is needed, give it a distinct form with a typed use. Force a retired SSA ID to equal a live constant index and check that only uses follow the redirect. Independently decode the emitted record against the sealed schema and source operation. Sharing the compiler's visitor as the oracle would miss a dropped operand.
 
-struct prim_graph;
+**Seal the entire join.** Validate incoming stack heights against the target, including late back edges and handler-specific stack transfers. [Seeding the first height](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/src/substrate/prim/ssa_builder.cpp#L617-L623) does not check the others. Unbound must remain distinguishable from a bound zero. A [zero payload](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/src/substrate/prim/ssa_builder.cpp#L230-L245) needs independent binding state on any possibly unbound scalar path. Otherwise keep the nullable object form. Check `if flag: x = 0` followed by an unconditional checked read on both paths.
 
-// 8-byte representation duality projection (Cranelift aegraphs-inspired, zero node bloat).
-struct rep_pair {
-    uint32_t boxed_id;
-    uint32_t unboxed_id;
-};
-static_assert(sizeof(rep_pair) == 8, "rep_pair must remain 8 bytes");
+**Convert only on the selected edge.** Suppose `P` branches to `J` or `K` and `Q` also enters `J`. Only `P → J` needs an object. Placing [the conversion](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/src/substrate/prim/ssa_builder.cpp#L274-L291) before `P`'s terminator is safe only as a proven inert projection there. Reuse the original handle or carry the requirement to the selected arm, splitting that edge if necessary. A real allocation needs the original permitted effect position, identity, failure and cleanup state. Otherwise retain the source operation. Extend the [single-successor case](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/tests/test_prim.cpp#L320-L356) with a live displaced reference, both arms and forced allocation failure. Verify the untouched arm never pays for or observes the box.
 
-enum class local_op : uint8_t {
-    load           = 0, // Bind ssa_val_id from live named local slot_idx (UnboundLocalError if unbound)
-    load_and_clear = 1, // PEP 709 LOAD_FAST_AND_CLEAR: transfer nullable slot_idx -> ssa_val_id (0 if unbound) and clear slot
-    store          = 2, // Write nullable ssa_val_id (0 restores unbound; non-null binds object) into live slot_idx
-    del            = 3, // Unbind live named local slot_idx (UnboundLocalError if already unbound)
-};
+### One lifter for different hosts
 
-inline constexpr uint8_t LOCAL_EV_NONE          = 0u;
-inline constexpr uint8_t LOCAL_EV_DEFER_RELEASE = 1u; // 3.14+ fused STORE_FAST_LOAD_FAST: defer old_raw close until load capture
+Keep CPython knowledge in `v16::py`. One build-selected adapter consumes the authoritative instruction walk, including extended operands, inline-cache widths, source positions, exception ranges and host-specific stack and ownership rules. Validate the exact build and executable form. [`PyCode_GetCode`](https://docs.python.org/3.12/c-api/code.html#c.PyCode_GetCode) alone need not expose what CPython executes. Never treat a specialized cache entry as an enduring proof.
 
-// Cold per-block named-local event record for prim::resume_boxed (0 native machine instructions).
-struct local_event {
-    uint32_t at_prim_pc; // Execute in resume_graph immediately before node at_prim_pc
-    uint32_t ssa_val_id; // Loaded projection node ID (load*) or source value ID (store; UINT32_MAX for del)
-    uint32_t bc_offset;  // Bytecode byte offset for line-step observer & UnboundLocalError traceback
-    int32_t  py_lineno;  // Python source line (V16_NO_LINE = -1 for synthetic events)
-    uint16_t slot_idx;   // Named Python fast-local index [0, co_nlocals)
-    local_op op;
-    uint8_t  flags;      // LOCAL_EV_NONE or LOCAL_EV_DEFER_RELEASE
-};
-static_assert(sizeof(local_event) == 20, "local_event must remain 20 bytes");
+The adapter invokes the same typed `slot_ssa_builder` actions with the actual byte offsets and ordering. Keep no intermediate opcode stream. Place an action in the common lifter only when the input, result, ownership, observation and failure contracts agree. A new minor must demonstrate equivalence or supply the differing action. Decline an unknown transition before executing the function. As in [Deegen](https://arxiv.org/abs/2411.11469) and [weval](https://cfallin.org/pubs/pldi2025_weval.pdf), specialize common semantics with known inputs. Here the specialization is build-time adapter selection and the existing builder, with no new generator or interpreter.
 
-// Braun et al. (CC 2013) single-pass on-the-fly block-argument SSA builder (~220 SLOC).
-class slot_ssa_builder {
-public:
-    explicit slot_ssa_builder(prim_graph& graph, uint16_t local_count) noexcept;
-
-    void          set_loc(uint32_t bc_offset, int32_t py_lineno) noexcept;
-    void          begin_block(uint32_t bb_id) noexcept;
-    void          seal_block(uint32_t bb_id) noexcept;
-    val<any_rep>  read_local(uint32_t bb_id, uint16_t slot_idx, val_rep rep) noexcept;
-    val<obj_ref>  load_and_clear_local(uint32_t bb_id, uint16_t slot_idx) noexcept;
-    void          write_local(uint32_t bb_id, uint16_t slot_idx, val<any_rep> v,
-                              uint8_t ev_flags = LOCAL_EV_NONE) noexcept;
-    void          delete_local(uint32_t bb_id, uint16_t slot_idx) noexcept;
-    void          push_eval(uint32_t bb_id, val<any_rep> v) noexcept;
-    val<any_rep>  pop_eval(uint32_t bb_id) noexcept;
-    void          emit_branch(val<bool> cond, uint32_t t_bb, uint32_t f_bb) noexcept;
-    void          emit_jump(uint32_t target_bb) noexcept;
-};
-
-} // namespace v16::prim
-```
+For a local store followed by a load, [3.12.10](https://github.com/python/cpython/blob/v3.12.10/Python/bytecodes.c#L197-L216) composes two instructions. [3.13.18](https://github.com/python/cpython/blob/v3.13.18/Python/bytecodes.c#L274-L288) uses a packed operand and does `SETLOCAL` before loading. [3.14.10](https://github.com/python/cpython/blob/v3.14.10/Python/bytecodes.c#L365-L393) and [3.15.2](https://github.com/python/cpython/blob/v3.15.2/Python/bytecodes.c#L336-L357) capture the loaded reference before closing the displaced one. A destructor that observes the next binding distinguishes the schedules. Preserve the exact version's instruction boundaries, release flag and unsplittable pair. Test an aliased source and destination, a displaced object's finalizer that changes the loaded binding, an unbound slot and an extended operand. Compare the actual event and ownership transcripts independently with the host. An opcode name or matching final value cannot establish equivalence.
 
 ## 2. Middle-End Invariants and Ownership Algebra
 
@@ -163,7 +48,11 @@ public:
 2. **Two-Phase `Unified64 + reg_alloc` & Flat Tagged Storage (Explicit Pareto Rejections)**: V16 retains its two-phase `Unified64` linear-scan allocator (`768` nodes compiled in `16.2 µs`) rather than TPDE-style single-pass greedy register allocation (which regresses steady-state code under `> 14` live GPRs by `+14%–17.7%` and inflates code size by `+20.7%`), and retains flat tagged contiguous buffers with branchless `csel`/`fcsel` rather than PyPy 4-array `Type-Based Stores` (`2.26x–3.29x` slower). Helper calls carry a compile-time `sync_mask`: `V16_SYNC_NONE` elides `step_cursor` memory stores strictly around C leaves guaranteed never to re-enter Python (`incref_pmost` and `decref_pmost` returning `0u`). Because CPython's free-threaded `_Py_DecRefShared` (`Objects/object.c:374-420`, `Python/brc.c:62-76,118-131`) can drain a detached owner thread's BRC queue and run **unrelated pending finalizers** when releasing an unmerged foreign-thread object (`ob_tid != 0 && ob_tid != _Py_ThreadId()`), `decref_pmost(obj_ref) -> uint32_t` executes **only** queue-free, non-final decrements — returning `0u` on immortals, stock GIL `ob_refcnt > 1` (`--ob_refcnt`), free-threaded owner-thread `ob_tid == _Py_ThreadId() && ob_ref_local > 1` (`--ob_ref_local`), or free-threaded already-merged `ob_tid == 0` (`_Py_REF_MERGED` CAS `shared_count > 1 -> shared_count - 1`) — and on **all other states leaves the reference count untouched and returns `1u`** in `w0`/`eax` so the caller branches (`cbnz w0` / `test eax, eax; jnz`) to a `V16_SYNC_FULL_CURSOR` `decref_cabi(obj_ref)` stub (where post-effect releases are additionally restricted by Theorem 2 to queue-free atomic leaves `{immortal, ob_tid == self, or ob_tid == 0}`). `V16_PRESERVE_MOST` is never applied to FP/SIMD helpers, and `reg_alloc.cpp` explicitly marks Clang's `preserve_most` vector clobbers (`x86_64`: all `xmm0..xmm15`; `arm64`: `v0..v7`, `v16..v31`, and upper 64 bits `v8..v15[127:64]`).
 3. **On-the-Fly Block-Argument SSA Sealing & Canonical `local_event` Tape (`prim::slot_ssa_builder`)**: Based on Braun et al. (CC 2013), `<substrate/prim/ssa_builder.hpp>` exposes `set_loc`, `begin_block`, `seal_block`, `read_local`, `load_and_clear_local`, `write_local`, `delete_local`, `push_eval`, `pop_eval`, `emit_branch`, and `emit_jump`, keeping each version-specific `src/v16/lift/py3XX.cpp` under `~170` lines of single-sweep bytecode translation into the canonical `resume_graph` (`16 B` `prim_node`s + per-block `20 B` `local_event` slices `[ev_begin, ev_end)`). Each checked load (`LOAD_FAST`, `LOAD_FAST_CHECK`, `LOAD_FAST_BORROW`, `LOAD_FAST_LOAD_FAST`) calls `read_local`, emitting a distinct `#21 borrow_pin` identity projection `prim_node` (`ssa_val_id`) and `local_op::load`; PEP 709 comprehension entry `LOAD_FAST_AND_CLEAR` (`Python/bytecodes.c:293-296`) calls `load_and_clear_local`, emitting a nullable `obj_ref` projection (`0` when unbound, without raising) and `local_op::load_and_clear` while marking `slot_idx` uninhabited; `STORE_FAST`, `STORE_FAST_MAYBE_NULL`, `STORE_FAST_LOAD_FAST`, and `STORE_FAST_STORE_FAST` (`Python/codegen.c:4918-4931`, `Python/bytecodes.c:336-357`) call `write_local` (`local_op::store`, restoring unbound state when the source `ssa_val_id` holds `0` from `load_and_clear_local`, and setting `LOCAL_EV_DEFER_RELEASE` strictly on the store half of `3.14+` `_PyStackRef` `STORE_FAST_LOAD_FAST` so `old_raw` closes only after the paired load operand is captured, whereas `STORE_FAST_STORE_FAST` across all versions and `3.13` `STORE_FAST_LOAD_FAST` use `LOCAL_EV_NONE` so the first store closes its displaced reference before the second slot is read or written); and `DELETE_FAST` calls `delete_local` (`local_op::del`).
 
-   Run folding, range propagation, GVN, LICM, SROA, unboxing and `stream_kernel` vectorization on a transient `opt_graph` clone in `compile_arena`. Fold `borrow_pin` projections only while retaining their owner requirements. Preserve the [recovery bindings](#resolving-exit-operands) of every `resume_graph` value and named local live at `(resume_prim_pc, resume_ev_idx)`. Never split a `LOCAL_EV_DEFER_RELEASE` pair. Hoisted guards use the preheader's coordinates. Strip exits follow the [commit rule](#strip-legality-and-recovery). The installed `compiled_unit` retains `resume_graph` and `local_events[]` (target `~1 KiB`) with the same 32 primitives for `prim::resume_boxed`.
+   Keep the verified `resume_graph` immutable. Build `opt_graph` in `compile_arena` only for selected work. Use existing source IDs to map inputs as needed. Seed demanded results, effects, guards, exit bindings, exceptional successors and loop-carried arguments. Close demands to a fixed point, including all incoming edges. A cold path can stay solely in the source graph if its whole interface is recoverable. Predeclare joins for cycles, simplify as operands become available and emit surviving computations once. Subsequent GVN, LICM, SROA, representation and strip passes operate on that projection. No mutation or alias of source storage through optimization. Fold `borrow_pin` only while retaining its ownership requirements. Preserve all [recovery bindings](#resolving-exit-operands), original effect order and [strip commits](#strip-legality-and-recovery). Never split a `LOCAL_EV_DEFER_RELEASE` pair. A moved guard needs the destination's recovery coordinates and proof that speculation is legal there.
+
+   **Account for both graphs.** [Node insertion](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ir.hpp#L393-L402) also appends an [8-byte location](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/debug.hpp#L15-L19). With `N` nodes and `E` local events that is `24N + 20E` bytes of source payload, or 1,556 bytes for 64 nodes and one event, before blocks, pools, rounding or maps. Projecting `M` nodes instead of copying all `N` saves `16(N-M) - I` bytes in node storage net of extra indexing and scratch `I`. Price any difference in location storage separately. It can lose on dense graphs. Compare peak arena bytes, compiler work, installed bytes and time to first result for tiny, dense, sparse and cyclic inputs. Verify both choices against the same immutable source and forced exits.
+
+   **Limit construction work before projection.** [Dense definitions](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/src/substrate/prim/ssa_builder.cpp#L197-L206) require `4B(L + H)` bytes for `B` tracked blocks, `L` locals and stack capacity `H`. Check the product and charge it before growing. Keep dense storage where it fits. Group [incomplete arguments](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/src/substrate/prim/ssa_builder.cpp#L329-L348) by block, visit affected users when [removing trivial parameters](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/src/substrate/prim/ssa_builder.cpp#L452-L483) and budget [constant comparisons](https://github.com/Yikai-Liao/v16/blob/01aa31dcc3dcd9b0932c8ca91705535be863f96b/cpp/include/substrate/prim/ir.hpp#L455-L466). Distinct constants alone can cost `C(C-1)/2` comparisons. First bound all work including rescans and abandoned builds under D2. Add an index only if it wins after charging its storage and construction. The linear bound for [resolving a redirect batch](#resolving-exit-operands) excludes discovering those redirects.
 
 4. **Representation and identity (`rep_pair_table`).** Index the existing `rep_pair` by the original boxed definition. Several distinct objects may share a numeric SSA value after optimization. Never infer a unique object from that value. For a selection such as `min(a, b)`, keep the winning operand's handle on the same edge when identity is live. Equal values select the first argument. A store of an existing float must install that object even if the displaced float has one reference. If a computed object escapes twice, materialize it once per dynamic definition and reuse its handle. Propagate identity demand backwards from returns, stores, calls, comparisons by identity and exit maps. Pure arithmetic consumers need only the payload.
 5. **Two-Tier Borrowing-Compatible Container Algebra**:
